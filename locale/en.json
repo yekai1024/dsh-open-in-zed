@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Open In Zed",
+    "description": "Open the current workspace in Zed straight from the session menu, just like VS Code or File Explorer. For Windows."
+  }
+}

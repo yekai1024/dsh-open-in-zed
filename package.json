@@ -1,0 +1,62 @@
+{
+  "name": "open-in-zed",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Open the current workspace in Zed straight from the session menu, just like VS Code or File Explorer. For Windows.",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "dsh",
+    "zed",
+    "open-in-app",
+    "editor",
+    "windows"
+  ],
+  "author": "yekai1024",
+  "license": "MIT",
+  "engines": {
+    "dsh": ">=0.2.2-rc.5"
+  },
+  "os": [
+    "win32"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yekai1024/dsh-open-in-zed.git"
+  },
+  "bugs": {
+    "url": "https://github.com/yekai1024/dsh-open-in-zed/issues"
+  },
+  "homepage": "https://github.com/yekai1024/dsh-open-in-zed#readme",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.png"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.png",
+    "README.md"
+  ],
+  "dependencies": {
+    "@deepseek-ai/schemastery": "~3.19.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-plugin-manager"
+      ]
+    }
+  }
+}

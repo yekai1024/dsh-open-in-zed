@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Open In Zed",
+    "description": "像打开 VS Code、资源管理器一样，在会话菜单里直接用 Zed 打开当前工作区。适用于 Windows。"
+  }
+}
