@@ -72,4 +72,4 @@ dsh plugin --profile desktop add open-in-zed@1.0.1
 
 ## License
 
-MIT
+[MIT](LICENSE)
