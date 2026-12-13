@@ -1,0 +1,17 @@
+name: Publish to npm
+
+on:
+  release:
+    types: [published]
+
+concurrency:
+  group: npm-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: ${{ !github.event.release.prerelease }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: yekai1024/dsh-market-index-cache/.github/workflows/npm-publish-reusable.yml@main
