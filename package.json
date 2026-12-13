@@ -1,6 +1,6 @@
 {
   "name": "open-in-zed",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "module",
   "description": "Open the current workspace in Zed straight from the session menu, just like VS Code or File Explorer. For Windows.",
   "keywords": [
