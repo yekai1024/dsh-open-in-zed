@@ -10,24 +10,48 @@
  * Its compile-time catalog declares `zed` only for darwin/linux, so Windows never
  * lists it. This Host wraps those already-registered handlers at runtime:
  *   - apps:     add `zed` to the JSON response, in catalog position;
- *   - icon/zed: serve the real Zed icon extracted from the local executable;
+ *   - icon/zed: serve the real Zed icon;
  *   - open:     handle app==='zed' with our argv launcher, pass the rest through.
  *
+ * Why the handler is wrapped instead of answering in the documented
+ * `webserver/request` waterfall: the official routes carry `auth: 'required'`, and
+ * the web server admits the request before it calls the handler. Replacing
+ * `route.handler` keeps that gate and the route's owner re-check; answering inside
+ * the waterfall would run ahead of admission and serve launches to callers the host
+ * had not authenticated. The tables holding those route objects
+ * (`webServer.exact`, `webServer.prefixes`) are not part of the published
+ * `webServer` contract, which is why this plugin bounds `engines.dsh` and states
+ * the dependency in its README.
+ *
+ * Two properties the wrapping keeps:
+ *   - it is re-checked on every request to those paths, so a reload of the official
+ *     plugin is picked up without restarting this one;
+ *   - every wrapper this activation installed is undone when this plugin
+ *     deactivates, so disabling the bundle takes Zed out of the menu again.
+ *
  * Configuration is persisted through `ctx.configEditor`, the sanctioned API for
- * profile-owned plugin config, so the client form writes the same profile patch
- * a hand edit would.
+ * profile-owned plugin config, so the client form writes the same row a settings
+ * edit would. This plugin never reads or rewrites the profile patch itself.
  */
 
 import { spawn } from 'node:child_process'
 import { isAbsolute, join, dirname } from 'node:path'
-import { stat, readFile, readdir, writeFile, rename, unlink } from 'node:fs/promises'
+import { stat, readFile, readdir } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { Readable } from 'node:stream'
 import { homedir } from 'node:os'
-import z from '@deepseek-ai/schemastery'
 
 export const name = 'open-in-zed'
-export const inject = ['webServer', 'connection', 'subprocess']
+
+/**
+ * Hard dependencies only. A Cordis context is a proxy: reading a service that is
+ * absent from `inject` throws `cannot get property "x" without inject`, even from
+ * inside a route handler — so anything read off `ctx` is either declared here or
+ * read through `ctx.get()`. `configEditor` takes the second form on purpose: it
+ * belongs to profile boot, and a host without one should still list Zed in the
+ * menu rather than leave this plugin waiting on a service that never arrives.
+ */
+export const inject = ['webServer', 'subprocess']
 
 /**
  * Zed's default Windows install location, derived from the current user rather
@@ -38,62 +62,77 @@ const DEFAULT_EXECUTABLE = join(
   'Programs', 'Zed', 'zed.exe',
 )
 
-/** Zed's executable path and the launch watch window, editable from the Plugins page. */
-export const Config = z.object({
-  executable: z.string().default(DEFAULT_EXECUTABLE),
-  launchWatchMs: z.natural().default(1500),
-})
+/** The row's own values, read as written and normalized in `apply`.
+ *
+ * This plugin deliberately ships no `Config` schema and no dependency on
+ * `@deepseek-ai/schemastery`. Both settings have exactly one shape each — a path
+ * and a millisecond count — and every consumer already checks the type and falls
+ * back to a default, so a schema would only add a vendored package and a second
+ * place to keep the defaults in step. The same trade is made in
+ * dsh-market-index-cache: the Loader hands the raw row config to `apply`, and the
+ * plugin validates it. The consequence is that the host's generic Configure page
+ * for this row has no form to render; the picker on this bundle's own page is the
+ * editing surface, and it validates the file before writing.
+ */
+const DEFAULT_WATCH_MS = 1500
+const MAX_WATCH_MS = 10_000
 
 const APPS_PATH = '/open-in-app/apps'
 const ICON_PREFIX = '/open-in-app/icon'
+const ZED_ICON_PATH = `${ICON_PREFIX}/zed`
 const OPEN_PATH = '/open-in-app/open'
 const CONFIG_PATH = '/open-in-zed/config'
 const BROWSE_PATH = '/open-in-zed/browse'
-const ZED_WRAPPED = Symbol.for('open-in-zed/wrapped')
+const OPEN_IN_APP_PREFIX = '/open-in-app/'
+
+/** Marks a route object this plugin wrapped, holding what to restore. */
+const WRAPPED = Symbol.for('open-in-zed/wrapped')
+/** Key of the process-wide holder on `globalThis`. */
+const SHARED = Symbol.for('open-in-zed/state')
+
 const ZED_ICON = join(fileURLToPath(new URL('.', import.meta.url)), 'icon.png')
 
 /**
- * Live values shared by the wrapped handlers. The handlers are installed once
- * per process (the shipped routes outlive one activation), so a config change
- * must be visible through this holder rather than captured in a closure.
+ * Live values shared by the wrapped handlers. The route objects belong to the
+ * official plugin and outlive one activation of this module, so a hot reload must
+ * not leave them reading a disposed context or a stale path: they read through this
+ * holder, which every activation refreshes.
  */
-const state = {
+const state = globalThis[SHARED] ??= {
   executable: DEFAULT_EXECUTABLE,
   watchMs: 1500,
+  /** The newest live context, for `subprocess` and logging. */
+  ctx: undefined,
+}
+globalThis[SHARED] = state
+
+/** The official open route's own ceiling; a larger body is not a launch request. */
+const MAX_OPEN_BODY_BYTES = 64 * 1024
+/** The settings body is one path; anything larger is not a save. */
+const MAX_CONFIG_BODY_BYTES = 8 * 1024
+/** The apps payload is a list of ids; past this the response is left untouched. */
+const MAX_APPS_BODY_BYTES = 256 * 1024
+
+function toBuffer(chunk, encoding) {
+  if (Buffer.isBuffer(chunk)) return chunk
+  if (typeof chunk === 'string') return Buffer.from(chunk, typeof encoding === 'string' ? encoding : 'utf8')
+  if (chunk instanceof Uint8Array) return Buffer.from(chunk)
+  return Buffer.from(String(chunk))
 }
 
 function sendJson(res, status, payload) {
   res.statusCode = status
   res.setHeader('content-type', 'application/json; charset=utf-8')
   res.setHeader('cache-control', 'no-store')
+  res.setHeader('x-content-type-options', 'nosniff')
   res.end(JSON.stringify(payload))
 }
 
-function rejected(ctx, req, res) {
-  const connection = Reflect.get(ctx, 'connection')
-  const rejection = typeof connection?.requestRejection === 'function'
-    ? connection.requestRejection(req)
-    : undefined
-  if (rejection === undefined) return false
-  res.statusCode = rejection
-  res.end()
+/** The shipped handlers gate on an owner Peer; every route here does the same. */
+function denyUnlessOwner(res, peer) {
+  if (peer?.principal?.kind === 'owner') return false
+  sendJson(res, 403, { code: 'forbidden', reason: 'owner access required' })
   return true
-}
-
-async function readAll(req) {
-  const chunks = []
-  for await (const chunk of req) chunks.push(Buffer.from(chunk))
-  return Buffer.concat(chunks).toString('utf8')
-}
-
-function scrubbedEnv() {
-  const env = {}
-  for (const [key, value] of Object.entries(process.env)) {
-    if (value === undefined) continue
-    if (/KEY|PASSWORD|SECRET|TOKEN/i.test(key) || key.toUpperCase().startsWith('DSH_')) continue
-    env[key] = value
-  }
-  return env
 }
 
 /** Detached argv launch with a short early-failure window. */
@@ -129,6 +168,17 @@ function launch(exe, directory, watchMs, logger) {
   })
 }
 
+/** Drop credentials before handing the environment to a GUI application. */
+function scrubbedEnv() {
+  const env = {}
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue
+    if (/KEY|PASSWORD|SECRET|TOKEN/i.test(key) || key.toUpperCase().startsWith('DSH_')) continue
+    env[key] = value
+  }
+  return env
+}
+
 /** Resolve the configured executable, falling back to a PATH lookup. */
 async function resolveExecutable(ctx) {
   const configured = state.executable
@@ -147,260 +197,313 @@ async function resolveExecutable(ctx) {
   }
 }
 
+/**
+ * Read a request body, refusing instead of buffering past the cap.
+ *
+ * `null` means the ceiling was hit; the remainder is drained so the refusal is a
+ * readable response rather than a socket cut.
+ */
+async function readCapped(req, maxBytes) {
+  const chunks = []
+  let size = 0
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : toBuffer(chunk)
+    size += buf.length
+    if (size > maxBytes) {
+      req.resume()
+      return null
+    }
+    chunks.push(buf)
+  }
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+/**
+ * One directory listing, or `undefined` when the path is missing, is not a
+ * directory, or cannot be read. A caller that was given a specific path reports
+ * that fact; a caller resolving a default only needs to know this place is out.
+ */
+async function listDirectory(path) {
+  try {
+    if (!(await stat(path)).isDirectory()) return undefined
+    return await readdir(path, { withFileTypes: true })
+  } catch {
+    return undefined
+  }
+}
+
 export function apply(ctx, config) {
-  state.executable = typeof config?.executable === 'string' && config.executable.length > 0
-    ? config.executable
-    : DEFAULT_EXECUTABLE
-  state.watchMs = Number.isFinite(config?.launchWatchMs) && config.launchWatchMs > 0
-    ? Math.min(config.launchWatchMs, 10_000)
-    : 1500
+  // Read the raw row: a missing, blank, or mistyped value falls back here rather
+  // than through a schema layer.
+  const executable = typeof config?.executable === 'string' ? config.executable.trim() : ''
+  state.executable = executable === '' ? DEFAULT_EXECUTABLE : executable
+  const watch = Number(config?.launchWatchMs)
+  state.watchMs = Number.isInteger(watch) && watch > 0 ? Math.min(watch, MAX_WATCH_MS) : DEFAULT_WATCH_MS
+  state.ctx = ctx
+
+  if (routeTables(ctx) === undefined) {
+    ctx.logger?.warn?.('open-in-zed: webServer route tables unavailable; the official open-in-app routes are required')
+  }
+
+  /** Disposal functions for the wrappers this activation installed. */
+  const installed = []
+  const ensureWrapped = () => {
+    const tables = routeTables(ctx)
+    if (tables === undefined) return
+    for (const wrap of [wrapApps, wrapIcon, wrapOpen]) {
+      const dispose = wrap(tables, ctx)
+      if (dispose !== undefined) installed.push(dispose)
+    }
+  }
 
   // Cordis activates plugins by dependency topology, NOT bundle list order, so
-  // this apply() can run before the shipped open-in-app registered its routes.
+  // this apply() can run before the shipped open-in-app registered its routes —
+  // and that plugin can re-register later without this one restarting. Rather
+  // than polling, re-check on the request itself: this listener runs before the
+  // server looks the route up, so a wrapper installed here applies to this very
+  // request. It answers nothing, so admission and the official handler still own
+  // every response.
+  ctx.on('webserver/request', (req, res, next) => {
+    try {
+      if (typeof req.url === 'string' && req.url.startsWith(OPEN_IN_APP_PREFIX)) ensureWrapped()
+    } catch (error) {
+      ctx.logger?.warn?.('open-in-zed: route check failed: %s', String(error))
+    }
+    return next()
+  })
+
+  ctx.effect(() => () => {
+    for (const dispose of installed.splice(0)) {
+      try {
+        dispose()
+      } catch (error) {
+        ctx.logger?.warn?.('open-in-zed: wrapper restore failed: %s', String(error))
+      }
+    }
+    if (state.ctx === ctx) state.ctx = undefined
+  }, 'open-in-zed: open-in-app wrappers')
+
+  registerConfigRoutes(ctx)
+  ctx.logger?.info?.('open-in-zed: ready (win32), executable %s', state.executable)
+}
+
+/** The private route tables, or `undefined` when the carrier does not expose them. */
+function routeTables(ctx) {
   const ws = ctx.webServer
   const exact = ws?.exact
   const prefixes = ws?.prefixes
-  if (!(exact instanceof Map) || !(prefixes instanceof Map)) {
-    ctx.logger?.warn?.('open-in-zed: webServer route tables unavailable; official open-in-app plugin missing?')
-    return
-  }
-
-  if (typeof exact.get(APPS_PATH)?.handler !== 'function') {
-    ctx.logger?.info?.('open-in-zed: official apps route not ready yet; waiting for it before wrapping')
-    let attempts = 0
-    const timer = setInterval(() => {
-      attempts += 1
-      if (typeof exact.get(APPS_PATH)?.handler === 'function') {
-        clearInterval(timer)
-        ctx.logger?.info?.('open-in-zed: official apps route appeared after %d polls', attempts)
-        wrapRoutes(ctx, exact, prefixes)
-      } else if (attempts >= 150) {
-        clearInterval(timer)
-        ctx.logger?.warn?.('open-in-zed: official apps route never appeared; giving up')
-      }
-    }, 100)
-    ctx.effect(() => () => clearInterval(timer), 'open-in-zed: route readiness watcher')
-  } else {
-    wrapRoutes(ctx, exact, prefixes)
-  }
-
-  registerConfigRoutes(ctx)
-}
-
-/** Install the three wrappers once; later activations only refresh `state`. */
-function wrapRoutes(ctx, exact, prefixes) {
-  // 1) GET /open-in-app/apps -- add zed to the resolved list in catalog order.
-  const appsRoute = exact.get(APPS_PATH)
-  if (typeof appsRoute?.handler === 'function' && !Reflect.get(appsRoute, ZED_WRAPPED)) {
-    Reflect.set(appsRoute, ZED_WRAPPED, true)
-    const originalApps = appsRoute.handler
-    appsRoute.handler = async (req, res) => {
-      const chunks = []
-      const origWrite = res.write.bind(res)
-      const origEnd = res.end.bind(res)
-      res.write = (chunk) => { if (chunk !== undefined) chunks.push(Buffer.from(chunk)); return true }
-      res.end = (chunk, ...args) => {
-        if (chunk !== undefined) chunks.push(Buffer.from(chunk))
-        const body = Buffer.concat(chunks).toString('utf8')
-        try {
-          const payload = JSON.parse(body)
-          if (payload && Array.isArray(payload.apps) && !payload.apps.includes('zed')) {
-            const apps = payload.apps.filter(id => id !== 'zed')
-            const anchor = apps.indexOf('windsurf')
-            apps.splice(anchor >= 0 ? anchor + 1 : apps.length, 0, 'zed')
-            payload.apps = apps
-            const text = JSON.stringify(payload)
-            res.setHeader('content-length', String(Buffer.byteLength(text)))
-            return origEnd(text, ...args)
-          }
-        } catch {
-          // Non-JSON (for example an auth rejection): pass through unchanged.
-        }
-        return origEnd(Buffer.concat(chunks), ...args)
-      }
-      try {
-        await originalApps(req, res)
-      } finally {
-        res.write = origWrite
-        res.end = origEnd
-      }
-    }
-  }
-
-  // 2) GET /open-in-app/icon/zed -- serve the real local Zed icon.
-  const iconRoute = prefixes.get(ICON_PREFIX)
-  if (typeof iconRoute?.handler === 'function' && !Reflect.get(iconRoute, ZED_WRAPPED)) {
-    Reflect.set(iconRoute, ZED_WRAPPED, true)
-    const originalIcon = iconRoute.handler
-    iconRoute.handler = async (req, res) => {
-      const pathname = new URL(String(req.url), 'http://localhost').pathname
-      if (pathname !== ICON_PREFIX + '/zed' && pathname !== ICON_PREFIX + '/zed/') {
-        await originalIcon(req, res)
-        return
-      }
-      if (rejected(ctx, req, res)) return
-      if (req.method !== 'GET') {
-        res.statusCode = 405
-        res.setHeader('allow', 'GET')
-        res.end()
-        return
-      }
-      try {
-        const bytes = await readFile(ZED_ICON)
-        res.statusCode = 200
-        res.setHeader('content-type', 'image/png')
-        res.setHeader('cache-control', 'public, max-age=3600')
-        res.end(bytes)
-      } catch (error) {
-        sendJson(res, 404, { code: 'not-found', reason: String(error?.message ?? error) })
-      }
-    }
-  }
-
-  // 3) POST /open-in-app/open -- handle zed, pass every other app through.
-  const openRoute = exact.get(OPEN_PATH)
-  if (typeof openRoute?.handler === 'function' && !Reflect.get(openRoute, ZED_WRAPPED)) {
-    Reflect.set(openRoute, ZED_WRAPPED, true)
-    const originalOpen = openRoute.handler
-    openRoute.handler = async (req, res) => {
-      let text
-      try {
-        text = await readAll(req)
-      } catch (error) {
-        sendJson(res, 400, { code: 'bad-request', reason: String(error?.message ?? error) })
-        return
-      }
-      let payload
-      try {
-        payload = JSON.parse(text)
-      } catch {
-        payload = undefined
-      }
-      if (payload?.app !== 'zed') {
-        const replay = Object.assign(Readable.from([Buffer.from(text)]), {
-          method: req.method,
-          url: req.url,
-          headers: req.headers,
-          socket: req.socket,
-        })
-        await originalOpen(replay, res)
-        return
-      }
-      if (rejected(ctx, req, res)) return
-      if (req.method !== 'POST') {
-        res.statusCode = 405
-        res.setHeader('allow', 'POST')
-        res.end()
-        return
-      }
-      const essence = String(req.headers['content-type']).split(';', 1)[0]?.trim().toLowerCase()
-      if (essence !== 'application/json') {
-        sendJson(res, 415, { code: 'unsupported-media-type' })
-        return
-      }
-      const directory = payload?.path
-      if (typeof directory !== 'string' || !isAbsolute(directory)) {
-        sendJson(res, 400, { code: 'bad-path', reason: 'path must be an absolute directory' })
-        return
-      }
-      try {
-        if (!(await stat(directory)).isDirectory()) {
-          sendJson(res, 404, { code: 'not-found', reason: 'directory does not exist' })
-          return
-        }
-      } catch (error) {
-        sendJson(res, 404, { code: 'not-found', reason: String(error?.message ?? error) })
-        return
-      }
-      const exe = await resolveExecutable(ctx)
-      if (exe === undefined) {
-        sendJson(res, 502, { code: 'executable-not-found', reason: state.executable })
-        return
-      }
-      const outcome = await launch(exe, directory, state.watchMs, ctx.logger)
-      if (!outcome.ok) {
-        sendJson(res, 502, { code: 'launch-failed', reason: outcome.reason })
-        return
-      }
-      sendJson(res, 200, { ok: true })
-    }
-  }
-
-  ctx.logger?.info?.('open-in-zed: official open-in-app routes extended with zed (win32)')
+  if (!(exact instanceof Map) || !(prefixes instanceof Map)) return undefined
+  return { exact, prefixes }
 }
 
 /**
- * Rewrite the `executable:` line inside this plugin's row in the profile patch.
+ * Install a wrapper on one route object, once.
  *
- * A line-oriented rewrite keeps the edit inside the one row that owns the
- * value: comments, key order, quoting of every other row, and the rest of the
- * document stay byte-identical. Returns the new text, or null when the row is
- * not present.
+ * @param route - the official route record, or `undefined` before it registers.
+ * @param make - builds the wrapper from the handler it replaces.
+ * @returns the restore for this installation, or `undefined` when nothing changed.
  */
-function replaceExecutableLine(text, executable) {
-  const lines = text.split('\n')
-  const quote = value => `'${value.replaceAll("'", "''")}'`
-  let rowStart = -1
-  for (let i = 0; i < lines.length; i += 1) {
-    if (/^\s*-\s*id:\s*['"]?open-in-zed['"]?\s*$/.test(lines[i])) { rowStart = i; break }
-  }
-  if (rowStart < 0) return null
-  // The row ends at the next top-level list item or end of file.
-  let rowEnd = lines.length
-  for (let i = rowStart + 1; i < lines.length; i += 1) {
-    if (/^\s*-\s+\S/.test(lines[i]) || /^\S/.test(lines[i])) { rowEnd = i; break }
-  }
-  let configAt = -1
-  for (let i = rowStart; i < rowEnd; i += 1) {
-    if (/^\s{2,}config:\s*$/.test(lines[i])) { configAt = i; break }
-  }
-  if (configAt < 0) {
-    // No config block yet: add one after the row's own keys.
-    const indent = (lines[rowStart].match(/^\s*/) ?? [''])[0]
-    lines.splice(rowEnd, 0, `${indent}  config:`, `${indent}    executable: ${quote(executable)}`)
-    return lines.join('\n')
-  }
-  // Replace an existing executable line inside the block, else insert one.
-  let configEnd = rowEnd
-  for (let i = configAt + 1; i < rowEnd; i += 1) {
-    const indented = /^\s{4,}/.test(lines[i])
-    const blank = lines[i].trim() === ''
-    if (!indented && !blank) { configEnd = i; break }
-  }
-  for (let i = configAt + 1; i < configEnd; i += 1) {
-    if (/^\s+executable:/.test(lines[i])) {
-      lines[i] = lines[i].replace(/^(\s+)executable:.*$/, `$1executable: ${quote(executable)}`)
-      return lines.join('\n')
+function once(route, make) {
+  if (typeof route?.handler !== 'function') return undefined
+  if (Reflect.get(route, WRAPPED) !== undefined) return undefined
+  const original = route.handler
+  const wrapper = make(original)
+  const mark = { original, wrapper }
+  Reflect.set(route, WRAPPED, mark)
+  route.handler = wrapper
+  return () => {
+    // Only undo our own installation: a later activation may already own the slot.
+    if (Reflect.get(route, WRAPPED) === mark && route.handler === wrapper) {
+      route.handler = original
+      Reflect.deleteProperty(route, WRAPPED)
     }
   }
-  lines.splice(configAt + 1, 0, `${(lines[configAt].match(/^\s*/) ?? [''])[0]}  executable: ${quote(executable)}`)
-  return lines.join('\n')
 }
 
-/**
- * Write one row's `executable` straight into the profile patch.
- *
- * `configEditor.edit()` only addresses rows the Loader exposes as profile-owned
- * entries; when this plugin's row is not among them, the sanctioned path is
- * unavailable and the user's click must still take effect. The profile patch is
- * the same document that service edits, so writing it here keeps one source of
- * truth. The write is atomic (temp file then rename) so a crash cannot truncate
- * the profile.
- */
-async function writeExecutableToProfile(patchPath, executable) {
-  const raw = await readFile(patchPath, 'utf8')
-  // A UTF-8 BOM is legal in a text file but some YAML parsers reject it.
-  const before = raw.charCodeAt(0) === 0xFEFF ? raw.slice(1) : raw
-  const next = replaceExecutableLine(before, executable)
-  if (next === null) throw new Error('profile patch has no open-in-zed row')
-  const temp = `${patchPath}.open-in-zed.tmp`
-  await writeFile(temp, next, 'utf8')
+/** GET /open-in-app/apps -- add zed to the resolved list in catalog order. */
+function wrapApps({ exact }) {
+  return once(exact.get(APPS_PATH), original => async (req, res, peer) => {
+    const origWrite = res.write.bind(res)
+    const origEnd = res.end.bind(res)
+    const held = []
+    /** Set once bytes went out unbuffered: the body can no longer be reassembled. */
+    let streamed = false
+
+    const restore = () => { res.write = origWrite; res.end = origEnd }
+
+    res.write = (chunk, encoding, callback) => {
+      const done = typeof encoding === 'function' ? encoding : callback
+      if (streamed) origWrite(chunk, encoding)
+      else if (chunk !== undefined && chunk !== null) {
+        if (sizeOf(held, chunk, encoding) > MAX_APPS_BODY_BYTES) {
+          streamed = true
+          for (const part of held) origWrite(part)
+          held.length = 0
+          origWrite(chunk, encoding)
+        } else held.push(toBuffer(chunk, encoding))
+      }
+      if (typeof done === 'function') queueMicrotask(done)
+      return true
+    }
+
+    res.end = (chunk, encoding, callback) => {
+      const done = typeof encoding === 'function' ? encoding : callback
+      restore()
+      if (streamed || chunk === undefined || chunk === null) return origEnd(chunk, encoding, callback)
+      const body = Buffer.concat([...held, toBuffer(chunk, encoding)])
+      const rewritten = rewriteApps(body)
+      // Unparseable, already listed, or framed in a way this response cannot
+      // re-frame: send exactly what the official handler produced.
+      if (rewritten === null || res.headersSent) return origEnd(body)
+      if (res.getHeader('content-encoding') !== undefined) res.removeHeader('content-length')
+      else if (res.getHeader('content-length') !== undefined) {
+        res.setHeader('content-length', String(Buffer.byteLength(rewritten)))
+      }
+      if (typeof done === 'function') queueMicrotask(done)
+      return origEnd(rewritten)
+    }
+
+    try {
+      await original(req, res, peer)
+    } finally {
+      restore()
+    }
+  })
+}
+
+function sizeOf(held, chunk, encoding) {
+  let total = 0
+  for (const part of held) total += part.length
+  return total + toBuffer(chunk, encoding).length
+}
+
+/** The apps payload with `zed` inserted, or `null` when it must not be touched. */
+function rewriteApps(body) {
+  let payload
   try {
-    await rename(temp, patchPath)
-  } catch (error) {
-    await unlink(temp).catch(() => {})
-    throw error
+    payload = JSON.parse(body.toString('utf8'))
+  } catch {
+    // Non-JSON (an auth rejection, a plain-text error): pass through unchanged.
+    return null
   }
+  if (!payload || !Array.isArray(payload.apps) || payload.apps.includes('zed')) return null
+  return JSON.stringify({ ...payload, apps: withZed(payload.apps) })
+}
+
+/**
+ * Place `zed` where the shipped catalog lists it: right after `windsurf`. When that
+ * editor is absent, fall back to the position of the other editors the catalog
+ * groups it with, so the entry stays in the editor block instead of drifting to the
+ * end of the menu behind the terminals.
+ */
+function withZed(apps) {
+  const list = apps.filter(id => id !== 'zed')
+  for (const anchor of ['windsurf', 'vscodeinsiders', 'vscode', 'cursor']) {
+    const at = list.indexOf(anchor)
+    if (at >= 0) {
+      list.splice(at + 1, 0, 'zed')
+      return list
+    }
+  }
+  list.push('zed')
+  return list
+}
+
+/** GET /open-in-app/icon/zed -- serve the real Zed icon. */
+function wrapIcon({ prefixes }) {
+  return once(prefixes.get(ICON_PREFIX), original => async (req, res, peer) => {
+    const pathname = new URL(String(req.url), 'http://localhost').pathname
+    if (pathname !== ZED_ICON_PATH && pathname !== `${ZED_ICON_PATH}/`) {
+      await original(req, res, peer)
+      return
+    }
+    if (denyUnlessOwner(res, peer)) return
+    if (req.method !== 'GET') {
+      res.statusCode = 405
+      res.setHeader('allow', 'GET')
+      res.end()
+      return
+    }
+    try {
+      const bytes = await readFile(ZED_ICON)
+      res.statusCode = 200
+      res.setHeader('content-type', 'image/png')
+      res.setHeader('cache-control', 'public, max-age=3600')
+      res.end(bytes)
+    } catch (error) {
+      sendJson(res, 404, { code: 'not-found', reason: String(error?.message ?? error) })
+    }
+  })
+}
+
+/** POST /open-in-app/open -- handle zed, pass every other app through. */
+function wrapOpen({ exact }, ctx) {
+  return once(exact.get(OPEN_PATH), original => async (req, res, peer) => {
+    const text = await readCapped(req, MAX_OPEN_BODY_BYTES)
+    if (text === null) {
+      // The body is already off the socket, so it cannot be replayed. A launch
+      // request this large is one the official route would refuse the same way.
+      sendJson(res, 413, { code: 'payload-too-large', reason: 'request body is too large' })
+      return
+    }
+    let payload
+    try {
+      payload = JSON.parse(text)
+    } catch {
+      payload = undefined
+    }
+    if (payload?.app !== 'zed') {
+      // Replay the consumed body for the shipped handler. It reads the stream,
+      // `method`, and `content-type`, all reproduced on the replacement.
+      const replay = Object.assign(Readable.from([Buffer.from(text)]), {
+        method: req.method,
+        url: req.url,
+        headers: req.headers,
+        socket: req.socket,
+        httpVersion: req.httpVersion,
+      })
+      await original(replay, res, peer)
+      return
+    }
+    if (denyUnlessOwner(res, peer)) return
+    if (req.method !== 'POST') {
+      res.statusCode = 405
+      res.setHeader('allow', 'POST')
+      res.end()
+      return
+    }
+    const essence = String(req.headers['content-type']).split(';', 1)[0]?.trim().toLowerCase()
+    if (essence !== 'application/json') {
+      sendJson(res, 415, { code: 'unsupported-media-type', reason: 'content-type must be application/json' })
+      return
+    }
+    const directory = payload?.path
+    if (typeof directory !== 'string' || !isAbsolute(directory)) {
+      sendJson(res, 400, { code: 'bad-path', reason: 'path must be an absolute directory' })
+      return
+    }
+    try {
+      if (!(await stat(directory)).isDirectory()) {
+        sendJson(res, 404, { code: 'not-found', reason: 'directory does not exist' })
+        return
+      }
+    } catch (error) {
+      sendJson(res, 404, { code: 'not-found', reason: String(error?.message ?? error) })
+      return
+    }
+    const host = state.ctx ?? ctx
+    const exe = await resolveExecutable(host)
+    if (exe === undefined) {
+      sendJson(res, 502, { code: 'executable-not-found', reason: state.executable })
+      return
+    }
+    const outcome = await launch(exe, directory, state.watchMs, host.logger)
+    if (!outcome.ok) {
+      sendJson(res, 502, { code: 'launch-failed', reason: outcome.reason })
+      return
+    }
+    sendJson(res, 200, { ok: true })
+  })
 }
 
 /** GET/POST the Zed path so the Plugins page form has something to talk to. */
@@ -410,8 +513,8 @@ function registerConfigRoutes(ctx) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: BROWSE_PATH,
-    handler: async (req, res) => {
-      if (rejected(ctx, req, res)) return
+    handler: async (req, res, peer) => {
+      if (denyUnlessOwner(res, peer)) return
       if (req.method !== 'GET') {
         res.statusCode = 405
         res.setHeader('allow', 'GET')
@@ -419,19 +522,28 @@ function registerConfigRoutes(ctx) {
         return
       }
       const requested = new URL(String(req.url), 'http://localhost').searchParams.get('path')
+      // No query: open on the directory the configured executable lives in, so
+      // the dialog usually shows `zed.exe` on the very first screen.
       const start = requested === null || requested.trim() === ''
         ? dirname(state.executable || DEFAULT_EXECUTABLE)
         : requested.trim()
-      const target = isAbsolute(start) ? start : homedir()
-      let entries
-      try {
-        if (!(await stat(target)).isDirectory()) {
-          sendJson(res, 400, { code: 'not-a-directory', reason: target })
-          return
+      let target = isAbsolute(start) ? start : homedir()
+      let entries = await listDirectory(target)
+      if (entries === undefined && requested === null) {
+        // The default install path is not there (Zed lives elsewhere, or is not
+        // installed yet): start on the home directory instead of on an error.
+        // An explicit path keeps its failure, because that is the one chosen.
+        const home = homedir()
+        if (home !== target) {
+          const homeEntries = await listDirectory(home)
+          if (homeEntries !== undefined) {
+            target = home
+            entries = homeEntries
+          }
         }
-        entries = await readdir(target, { withFileTypes: true })
-      } catch (error) {
-        sendJson(res, 400, { code: 'unreadable', reason: String(error?.message ?? error) })
+      }
+      if (entries === undefined) {
+        sendJson(res, 400, { code: 'not-a-directory', reason: target })
         return
       }
       const directories = entries
@@ -454,8 +566,8 @@ function registerConfigRoutes(ctx) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: CONFIG_PATH,
-    handler: async (req, res) => {
-      if (rejected(ctx, req, res)) return
+    handler: async (req, res, peer) => {
+      if (denyUnlessOwner(res, peer)) return
       if (req.method === 'GET') {
         sendJson(res, 200, { executable: state.executable, launchWatchMs: state.watchMs })
         return
@@ -468,17 +580,22 @@ function registerConfigRoutes(ctx) {
       }
       const essence = String(req.headers['content-type']).split(';', 1)[0]?.trim().toLowerCase()
       if (essence !== 'application/json') {
-        sendJson(res, 415, { code: 'unsupported-media-type' })
+        sendJson(res, 415, { code: 'unsupported-media-type', reason: 'content-type must be application/json' })
         return
       }
-      let body
+      const body = await readCapped(req, MAX_CONFIG_BODY_BYTES)
+      if (body === null) {
+        sendJson(res, 413, { code: 'payload-too-large', reason: 'request body is too large' })
+        return
+      }
+      let parsed
       try {
-        body = JSON.parse(await readAll(req))
+        parsed = JSON.parse(body)
       } catch {
-        sendJson(res, 400, { code: 'bad-request' })
+        sendJson(res, 400, { code: 'bad-request', reason: 'request body must be JSON' })
         return
       }
-      const executable = typeof body?.executable === 'string' ? body.executable.trim() : ''
+      const executable = typeof parsed?.executable === 'string' ? parsed.executable.trim() : ''
       if (executable === '') {
         sendJson(res, 400, { code: 'bad-path', reason: 'empty executable' })
         return
@@ -494,36 +611,49 @@ function registerConfigRoutes(ctx) {
           return
         }
       }
-      const editor = Reflect.get(ctx, 'configEditor')
-      const all = typeof editor?.entries === 'function' ? editor.entries() : []
-      const entry = all.find(candidate => candidate.options.id === name)
-      if (entry !== undefined && typeof editor?.edit === 'function') {
-        try {
-          await editor.edit(entry, current => ({ ...current, executable }))
-          state.executable = executable
-          sendJson(res, 200, { ok: true, executable })
-          return
-        } catch (error) {
-          // Fall through: the Loader path can still fail (a reload race, a
-          // read-only layer). The profile file below is the same document.
-          ctx.logger?.warn?.('open-in-zed: configEditor.edit failed, writing the profile patch directly: %s', String(error))
-        }
-      }
-      const patchPath = typeof editor?.documentPath === 'string'
-        ? editor.documentPath
-        : Reflect.get(Reflect.get(ctx, 'profileContext') ?? {}, 'patchPath')
-      if (typeof patchPath !== 'string' || patchPath === '') {
-        sendJson(res, 501, { code: 'no-profile-patch', reason: 'profile patch path unavailable' })
+      const outcome = await saveExecutable(ctx, executable)
+      if (outcome.ok) {
+        // The write restarts this plugin, whose activation re-reads the row and
+        // refreshes `state`. The assignment only covers a host that does not.
+        state.executable = executable
+        sendJson(res, 200, { ok: true, executable, via: outcome.via })
         return
       }
-      try {
-        await writeExecutableToProfile(patchPath, executable)
-      } catch (error) {
-        sendJson(res, 500, { code: 'save-failed', reason: String(error?.message ?? error) })
-        return
-      }
-      state.executable = executable
-      sendJson(res, 200, { ok: true, executable })
+      // The profile row is the only place this value lives: a refused write is
+      // reported with the editor's own reason, never routed around.
+      ctx.logger?.warn?.('open-in-zed: save rejected (%s): %s', outcome.code, outcome.reason)
+      sendJson(res, outcome.status, { code: outcome.code, reason: outcome.reason })
     },
   }), 'open-in-zed: ' + CONFIG_PATH)
+}
+
+/**
+ * Persist the executable through the sanctioned editor.
+ *
+ * `ctx.fiber.entry` is this plugin's own row; `configEditor.entries()` is the
+ * fallback for a host that hands the plugin no entry of its own. Editing an
+ * ordinary field restarts the plugin, so `apply()` re-reads the row afterwards.
+ */
+async function saveExecutable(ctx, executable) {
+  const editor = ctx.get('configEditor')
+  if (typeof editor?.edit !== 'function') {
+    return { ok: false, status: 501, code: 'no-config-editor', reason: 'this profile exposes no configuration editor' }
+  }
+  let entry = ctx.fiber?.entry
+  if (entry === undefined && typeof editor.entries === 'function') {
+    entry = editor.entries().find(candidate => candidate.options?.id === name)
+  }
+  if (entry === undefined) {
+    return { ok: false, status: 501, code: 'no-config-entry', reason: 'this plugin has no addressable profile row' }
+  }
+  try {
+    await editor.edit(entry, current => ({ ...current, executable }))
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    // A higher layer already owns this row: writing the profile patch would be a
+    // value that never takes effect, so the conflict is surfaced instead.
+    const overridden = /overrid/i.test(reason)
+    return { ok: false, status: overridden ? 409 : 502, code: overridden ? 'overridden-by-higher-layer' : 'save-rejected', reason }
+  }
+  return { ok: true, via: 'configEditor' }
 }

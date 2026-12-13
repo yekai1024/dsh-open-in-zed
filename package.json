@@ -15,7 +15,7 @@
   "author": "yekai1024",
   "license": "MIT",
   "engines": {
-    "dsh": ">=0.2.2-rc.5"
+    "dsh": "^0.3.0-rc.1"
   },
   "os": [
     "win32"
@@ -29,6 +29,9 @@
   },
   "homepage": "https://github.com/yekai1024/dsh-open-in-zed#readme",
   "main": "index.js",
+  "scripts": {
+    "test": "node verify.mjs"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -43,9 +46,6 @@
     "icon.png",
     "README.md"
   ],
-  "dependencies": {
-    "@deepseek-ai/schemastery": "~3.19.0"
-  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

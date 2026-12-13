@@ -19,8 +19,10 @@ window.__ModuleLoader__.load({
     const h = React.createElement
 
     const NS = 'open-in-zed'
-    const CONFIG_ROUTE = 'open-in-zed/config'
-    const BROWSE_ROUTE = 'open-in-zed/browse'
+    // Absolute paths: the settings page can be open under a nested route, and a
+    // bare relative fetch would then resolve against that route's directory.
+    const CONFIG_ROUTE = '/open-in-zed/config'
+    const BROWSE_ROUTE = '/open-in-zed/browse'
 
     const dictionaries = {
       zh: {
@@ -28,7 +30,7 @@ window.__ModuleLoader__.load({
         'config.current': '当前',
         'config.choose': '选择…',
         'config.saved': '已保存',
-        'config.saveFailed': '保存失败，请重试',
+        'config.saveFailed': '未能保存',
         'config.hint': '若 Zed 装在其它位置，点「选择…」找到 zed.exe，选好后自动保存。',
         'dialog.title': '选择 zed.exe',
         'dialog.up': '上一级',
@@ -205,7 +207,6 @@ window.__ModuleLoader__.load({
     function PickerDialog({ t, onCancel, onPicked }) {
       const [dir, setDir] = React.useState(undefined)
       const [state, setState] = React.useState({ phase: 'loading' })
-      const [hover, setHover] = React.useState(null)
 
       const load = React.useCallback(async path => {
         setState({ phase: 'loading' })
@@ -260,8 +261,6 @@ window.__ModuleLoader__.load({
                     key: entry.name,
                     type: 'button',
                     style: styles.item,
-                    onMouseEnter: () => { setHover(entry.name) },
-                    onMouseLeave: () => { setHover(current => (current === entry.name ? null : current)) },
                     // The Host composes the child path, so the separator stays
                     // whatever this filesystem uses.
                     onClick: () => { void load(entry.path) },
