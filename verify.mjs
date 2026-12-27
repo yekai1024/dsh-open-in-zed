@@ -216,6 +216,24 @@ function fresh(payload = JSON.stringify({ apps: ['explorer', 'vscode', 'sublimet
   check('apps: no route check warning', !h.logs.some(l => String(l[1][0]).includes('route tables unavailable')))
 }
 
+// 1b. DSH 0.4.0's sendJson omits content-length; rewriting must still land.
+{
+  const h = fresh()
+  h.exact.set('/open-in-app/apps', {
+    kind: 'exact', path: '/open-in-app/apps', auth: 'required',
+    handler: async (req, res) => {
+      res.statusCode = 200
+      res.setHeader('content-type', 'application/json; charset=utf-8')
+      res.setHeader('cache-control', 'no-store')
+      res.end(JSON.stringify({ apps: ['explorer', 'vscode'] }))
+    },
+  })
+  const res = await request(h, '/open-in-app/apps')
+  const payload = JSON.parse(res.body)
+  check('apps 0.4.0: zed added without content-length', payload.apps.includes('zed'), res.body)
+  check('apps 0.4.0: no stale content-length invented', res.getHeader('content-length') === undefined, String(res.getHeader('content-length')))
+}
+
 // 2. Wrapping is lazy: nothing installed until a request arrives, then it holds.
 {
   const h = fresh()

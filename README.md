@@ -58,9 +58,9 @@ Zed 会打开该会话正在使用的工作区文件夹。如果打不开，界�
 
 ## 兼容性说明
 
-本插件通过扩展 DeepSeek Harness 内置的 open-in-app 路由来工作：它替换官方三条路由的 handler，属于对宿主内部实现的依赖，而非稳定的公开 API。因此版本范围收在 `^0.3.0-rc.1`（只接受 0.3.x），升级宿主主版本前请先确认插件已跟进。
+本插件通过扩展 DeepSeek Harness 内置的 open-in-app 路由来工作：它替换官方三条路由的 handler，属于对宿主内部实现的依赖，而非稳定的公开 API，宿主若在后续版本改动这些内部路由，插件会随宿主升级再跟进。
 
-已在 DeepSeek Harness `0.3.0-rc.1` 上验证。老版本（0.2.x 及更早）请安装 1.0.1：
+已在 DeepSeek Harness `0.3.0-rc.1` 与 `0.4.0-rc.1` 上验证。老版本（0.2.x 及更早）请安装 1.0.1：
 
 ```sh
 dsh plugin --profile desktop add open-in-zed@1.0.1
